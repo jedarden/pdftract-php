@@ -25,14 +25,17 @@
 # reaches this path.
 #
 # When php is missing entirely — the lab's nix store has garbage-collected
-# the php-with-extensions profile more than once — the script re-executes
-# itself inside the official php:8.2-cli image: repo mounted at /app,
-# invoked as the calling uid:gid (so a container-side composer install does
-# not leave root-owned vendor/ artifacts). The license gate, the composer
-# bootstrap, and the suite then all take their normal code paths in the
-# container. DOD_DOCKER=1 marks the re-exec so a container that somehow
+# the php-with-extensions profile more than once — the script falls back to
+# docker. The suite runs in the official php:8.2-cli image (repo mounted at
+# /app, invoked as the calling uid:gid so no container artifacts are left
+# root-owned). That image ships neither ext-zip nor unzip/7z, so a missing
+# vendor/ is provisioned first with the composer:2 image (composer + zip
+# tooling), reusing the host composer cache when one exists; the locked
+# deps are pure PHP, so the vendor/ tree is portable between the two
+# images. DOD_DOCKER=1 marks the suite re-exec so a container that somehow
 # lacks php errors instead of recursing; boxes without docker keep the
-# plain error, and CI's builder image never reaches this path either.
+# plain error, and CI's builder image (php on PATH) never reaches any of
+# this.
 
 set -euo pipefail
 
@@ -55,7 +58,29 @@ if ! command -v php >/dev/null 2>&1; then
         exit 1
     fi
     if command -v docker >/dev/null 2>&1; then
-        echo "==> php not found on PATH or in the nix store; re-running inside docker php:8.2-cli" >&2
+        # The suite image cannot provision vendor/ itself: php:8.2-cli ships
+        # neither ext-zip nor unzip/7z, so composer cannot extract dist
+        # downloads in it. Provision with the composer image first (it
+        # bundles composer plus zip tooling); the locked deps are pure PHP,
+        # so the vendor/ tree is portable between the two images.
+        if [[ ! -f vendor/autoload.php ]]; then
+            COMPOSER_DOCKER_ARGS=(run --rm --user "$(id -u):$(id -g)")
+            if [[ -d "$HOME/.cache/composer" ]]; then
+                COMPOSER_DOCKER_ARGS+=(
+                    -e COMPOSER_CACHE_DIR=/tmp/composer-cache
+                    -v "$HOME/.cache/composer":/tmp/composer-cache
+                )
+            fi
+            echo "==> vendor/ missing; provisioning it with the composer:2 image" \
+                "(php:8.2-cli lacks the zip tooling composer needs to extract dists)" >&2
+            docker "${COMPOSER_DOCKER_ARGS[@]}" \
+                -v "$REPO_ROOT":/app -w /app \
+                composer:2 install --no-interaction --no-progress || {
+                echo "error: composer install via the composer:2 image failed; cannot provision vendor/" >&2
+                exit 1
+            }
+        fi
+        echo "==> php not found on PATH or in the nix store; running the suite inside docker php:8.2-cli" >&2
         exec docker run --rm \
             -e DOD_DOCKER=1 \
             --user "$(id -u):$(id -g)" \
