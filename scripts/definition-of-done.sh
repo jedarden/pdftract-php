@@ -23,6 +23,16 @@
 # checksum-pinned composer phar into a temp dir and runs it through the php
 # already resolved above; CI's builder image carries composer and never
 # reaches this path.
+#
+# When php is missing entirely — the lab's nix store has garbage-collected
+# the php-with-extensions profile more than once — the script re-executes
+# itself inside the official php:8.2-cli image: repo mounted at /app,
+# invoked as the calling uid:gid (so a container-side composer install does
+# not leave root-owned vendor/ artifacts). The license gate, the composer
+# bootstrap, and the suite then all take their normal code paths in the
+# container. DOD_DOCKER=1 marks the re-exec so a container that somehow
+# lacks php errors instead of recursing; boxes without docker keep the
+# plain error, and CI's builder image never reaches this path either.
 
 set -euo pipefail
 
@@ -40,7 +50,19 @@ if ! command -v php >/dev/null 2>&1; then
 fi
 
 if ! command -v php >/dev/null 2>&1; then
-    echo "error: php not found on PATH (and no nix php-with-extensions profile present)" >&2
+    if [[ "${DOD_DOCKER:-0}" == "1" ]]; then
+        echo "error: php not found on PATH inside the docker fallback container" >&2
+        exit 1
+    fi
+    if command -v docker >/dev/null 2>&1; then
+        echo "==> php not found on PATH or in the nix store; re-running inside docker php:8.2-cli" >&2
+        exec docker run --rm \
+            -e DOD_DOCKER=1 \
+            --user "$(id -u):$(id -g)" \
+            -v "$REPO_ROOT":/app -w /app \
+            php:8.2-cli bash scripts/definition-of-done.sh "$@"
+    fi
+    echo "error: php not found on PATH (no nix php-with-extensions profile present, and docker is unavailable)" >&2
     exit 1
 fi
 
